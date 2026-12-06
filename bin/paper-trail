@@ -1,0 +1,725 @@
+#!/usr/bin/env python3
+"""Paper Trail — pull the decisions back out of your agent transcripts.
+
+Plain CLI on purpose. Any model or none can run these commands, and so can a
+cron job. Reading, sorting and joining happen on this machine and need no API key
+and no network. Two commands send text to a model runner you choose: `explain`
+and `why --explain`. Each states what would leave and asks first; with no
+one at the terminal, nothing goes to a cloud runner unless
+PT_UNATTENDED_CLOUD_SENDS=allow.
+
+    paper-trail setup         first run: find what is on this machine
+    paper-trail projects      what is on disk, and what is allowed
+    paper-trail scan          read the allowed sessions, build the index
+    paper-trail loops         what you dropped, oldest first
+    paper-trail explain       recover WHY the decisions were made (sends text, asks first)
+    paper-trail rules         the rules you had to give more than once
+    paper-trail why <file>    the conversation that decided this file
+    paper-trail notes         write the notes into a vault folder
+    paper-trail doctor        check the settings before blaming the data
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import shutil
+import sys
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT))
+
+from lib import consent, discovery, explain, index, notes, setup, signals, why  # noqa: E402
+from lib.config import Settings, SettingNotStated  # noqa: E402
+
+
+def _settings() -> Settings:
+    return Settings()
+
+
+def _has_fix() -> bool:
+    """`fix` is in the private copy only; the public copy leaves its module out."""
+    return importlib.util.find_spec("lib.fix") is not None
+
+
+def _fix_cli():
+    from lib import fix_cli
+
+    return fix_cli
+
+
+def _permit(args, settings):
+    """The gate every send passes, set for how this command was run.
+
+    A person is at the terminal only when standard input is one and the command
+    was not told to be quiet. Anything else — a schedule, a pipe, an agent running
+    the command — is treated as no one being there.
+    """
+    at_terminal = sys.stdin.isatty() and not getattr(args, "quiet", False)
+
+    def permit(outgoing):
+        return consent.gate(
+            outgoing,
+            at_terminal=at_terminal,
+            unattended_cloud=settings.unattended_cloud_sends,
+        )
+
+    return permit
+
+
+def cmd_home(args) -> int:
+    """What this is, what it found, and what to type next.
+
+    A tool nobody can remember how to use is a tool that gets used once. Running
+    it with no arguments answers the three questions in order: what it is, what
+    it has on you, and what to do about it.
+    """
+    settings = _settings()
+    entries = index.load()
+    print("Paper Trail — what you and your agents decided, dug back out of the transcripts.\n")
+    if not discovery.read_allowlist():
+        print("  Nothing is allowed to be read yet, which is the safe starting point.\n")
+        print("    paper-trail setup        find what is on this machine (reads no messages)")
+        return 0
+    if not entries:
+        print("  Allowed, but not read yet.\n")
+        print("    paper-trail scan         read the allowed sessions")
+        return 0
+
+    loops = notes.terminal_loops(entries, settings.stale_after_days, 0).splitlines()[0]
+    repeats = sum(1 for e in entries if e.kind == signals.STANDING_RULE and e.repeat)
+    chosen = [e for e in entries if e.kind == signals.DECISION]
+    reasons = explain.load_cache()
+    explained = sum(1 for e in chosen if e.key() in reasons
+                    and reasons[e.key()].gives_a_reason())
+    joined = sum(1 for e in entries if e.changes)
+    when = index.local_time(index.scanned_at())
+    sessions = len({e.session for e in entries})
+
+    print(f"  Last read {when} · {sessions} sessions had something in them · "
+          f"{joined} findings carry the code they changed\n")
+    print(f"  {loops.split(' open loops')[0]:>4}  open loops       you dropped these and nothing picked them up")
+    print( "        →  paper-trail loops\n")
+    print(f"  {repeats:>4}  repeated rules   you had to give these more than once")
+    print( "        →  paper-trail rules\n")
+    print(f"  {len(chosen):>4}  decisions        explicit choices — {explained} carry the reasoning behind them")
+    print( "        →  paper-trail explain\n")
+    print("  Ask about any file    paper-trail why lib/notes.py")
+    print("  Put it in your vault  paper-trail notes --out \"<your vault>/Paper Trail\"")
+    print("  Read it all again     paper-trail scan")
+    return 0
+
+
+def cmd_setup(args) -> int:
+    settings = _settings()
+    root = settings.transcripts_root
+    codex_root = settings.codex_root
+    if not root.exists() and not codex_root.exists():
+        print(
+            f"No agent transcripts at {root} or {codex_root}\n\n"
+            f"  The first is where Claude Code keeps its session files, the second is\n"
+            f"  where Codex keeps its own. If you keep them somewhere else, set\n"
+            f"  PT_TRANSCRIPTS_ROOT or PT_CODEX_ROOT in\n"
+            f"  {Path(discovery.REPO_ROOT, '_config', 'settings.env')}"
+        )
+        return 1
+
+    for path in (discovery.projects_path(), discovery.repos_path()):
+        if setup.already_chosen(path) and not args.force:
+            print(
+                f"{path.name} already says what may be read, so nothing was changed.\n"
+                f"  Look at it:   {path}\n"
+                f"  Start again:  paper-trail setup --force"
+            )
+            return 0
+
+    candidates = []
+    if root.exists():
+        print(f"Looking through {root} ...")
+        candidates = setup.survey(root)
+    if codex_root.exists():
+        print(f"Looking through {codex_root} ...")
+        candidates = setup.merge(candidates, setup.survey_codex(codex_root))
+    if not candidates:
+        print("  Nothing there. No session files, so there is nothing to read.")
+        return 1
+
+    discovery.projects_path().write_text(
+        setup.render_projects(candidates, allow=args.allow_all), encoding="utf-8"
+    )
+    discovery.repos_path().write_text(
+        setup.render_repos(candidates, allow=args.allow_all), encoding="utf-8"
+    )
+
+    sessions = sum(c.sessions for c in candidates)
+    megabytes = sum(c.megabytes for c in candidates)
+    both = sum(1 for c in candidates if "+" in c.source)
+    repos = len({c.repo for c in candidates if c.repo})
+    print(
+        f"\n  {len(candidates)} projects · {sessions} sessions · {megabytes:,.0f} MB "
+        f"· {repos} repositories\n"
+    )
+    for candidate in candidates[:8]:
+        print(
+            f"    {candidate.sessions:>5} sessions  {candidate.cwd or candidate.folder}"
+            + ("" if candidate.source == "Claude Code" else f"   [{candidate.source}]")
+        )
+    if both:
+        print(f"\n    {both} of them have history from both agents.")
+    if len(candidates) > 8:
+        print(f"    ... and {len(candidates) - 8} more, all of them in the file.")
+
+    if args.allow_all:
+        print(
+            "\n  Everything is switched ON, because you asked with --allow-all.\n"
+            "  Read the file before you scan if any of it is private:\n"
+            f"    {discovery.projects_path()}\n\n  Then: paper-trail scan"
+        )
+        return 0
+    print(
+        "\n  Everything is switched OFF. Nothing has been read.\n\n"
+        "  Open this and delete the `# ` in front of what Paper Trail may read:\n"
+        f"    {discovery.projects_path()}\n"
+        f"    {discovery.repos_path()}\n\n"
+        "  Think about mailboxes, medical or legal papers, other people's data and\n"
+        "  anything under an agreement you signed. The tool cannot tell those apart.\n\n"
+        "  Then: paper-trail scan"
+    )
+    return 0
+
+
+def cmd_projects(args) -> int:
+    settings = _settings()
+    allowlist = discovery.read_allowlist()
+    rows = discovery.list_candidates(settings.transcripts_root, allowlist)
+    # Codex files its sessions by date, so a project is only known from the working
+    # directory in a file's first records (as `setup` reads it); no message is read.
+    by_name = {name: i for i, (name, _on, _n) in enumerate(rows)}
+    for candidate in setup.survey_codex(settings.codex_root):
+        if candidate.folder in by_name:
+            name, is_on, count = rows[by_name[candidate.folder]]
+            rows[by_name[candidate.folder]] = (name, is_on, count + candidate.sessions)
+        else:
+            rows.append((candidate.folder, discovery.is_allowed(candidate.folder, allowlist),
+                         candidate.sessions))
+    if not rows:
+        print(f"No project folders under {settings.transcripts_root}, and no Codex sessions "
+              f"under {settings.codex_root}")
+        return 1
+    allowed = [r for r in rows if r[1]]
+    shown = [r for r in rows if r[2] >= args.min_sessions or r[1]]
+    shown.sort(key=lambda r: (-r[2], r[0]))
+    hidden = len(rows) - len(shown)
+    print(f"{len(rows)} project folders, {len(allowed)} allowed.\n")
+    print(f"  {'':3} {'sessions':>8}  folder name (paste this into projects.txt)")
+    for name, is_on, count in shown:
+        mark = "ON " if is_on else "   "
+        label = discovery.readable_project_name(name)
+        suffix = "" if label == name else f"   [{label}]"
+        print(f"  {mark} {count:>8}  {name}{suffix}")
+    if hidden:
+        print(
+            f"\n  {hidden} folders with fewer than {args.min_sessions} sessions not shown. "
+            f"Use --min-sessions 1 to see them."
+        )
+    if not allowed:
+        print(
+            f"\nNothing is allowed yet, which is the safe default. Add folder names "
+            f"to:\n  {discovery.projects_path()}\n"
+            f"Use the raw folder name, not the readable one."
+        )
+    return 0
+
+
+def cmd_scan(args) -> int:
+    settings = _settings()
+    allowlist = discovery.read_allowlist()
+    sessions = discovery.find_sessions(settings.transcripts_root, allowlist)
+    codex = discovery.find_codex_sessions(settings.codex_root, allowlist)
+    sessions.extend(codex)
+    if not sessions:
+        print("No session files found in the allowed projects.")
+        return 1
+    total_bytes = sum(s.size for s in sessions)
+    from_codex = f", {len(codex)} of them from Codex" if codex else ""
+    print(
+        f"Reading {len(sessions)} sessions ({total_bytes / 1_048_576:.0f} MB){from_codex} ..."
+    )
+
+    def progress(done, total):
+        print(f"  {done}/{total}", end="\r", flush=True)
+
+    entries, timeline = index.build(
+        sessions,
+        min_chars=settings.min_message_chars,
+        max_chars=settings.max_message_chars,
+        context_chars=settings.context_chars,
+        progress=progress if not args.quiet else None,
+    )
+    print(" " * 30, end="\r")
+    kept = index.kept_from_before(entries, sessions, allowlist=allowlist,
+                                  repo_allowlist=discovery.read_repo_allowlist())
+    index.mark_followups(
+        entries + kept, timeline, settings.followup_terms, settings.rare_term_max_messages
+    )
+
+    # Two working directories can share one allowed name. Said whether or not
+    # any repository is allowed, because it is about what may be read.
+    where = [(s.project, discovery.session_cwd(s.path)) for s in sessions]
+    clashes = discovery.colliding_directories([(name, cwd) for name, cwd in where if cwd])
+    for name, directories in clashes.items():
+        print(
+            f"\n  Two directories share the name `{name}`, so allowing it allows both:"
+        )
+        for directory in directories:
+            print(f"    {directory}")
+        print(
+            "  That is how the name is built — every character that is not a letter,\n"
+            "  a digit or a dash becomes a dash. Check you meant to read both."
+        )
+
+    # The join. Reading the sessions again for their shape is a second pass on
+    # purpose: the first pass keeps only what a person typed, and this one keeps
+    # only times and paths. Neither has to know about the other.
+    allowed_roots = discovery.read_repo_allowlist()
+    if allowed_roots:
+        print("Joining what was said to what changed ...")
+        spans = index.build_spans(
+            sessions, allowed_roots, progress=progress if not args.quiet else None
+        )
+        print(" " * 30, end="\r")
+        starts = sorted(s.start for s in spans if s.start)
+        commits = index.gather_commits(
+            allowed_roots,
+            since=index.provenance.since_stamp(starts[0]) if starts else None,
+        )
+        stats = index.link_changes(
+            entries,
+            spans,
+            commits,
+            lookback_minutes=settings.join_lookback_minutes,
+            grace_minutes=settings.commit_grace_minutes,
+        )
+        index.save_spans(spans)
+    else:
+        spans, stats = [], None
+        print(
+            "No repositories allowed, so nothing is joined to code.\n"
+            f"  Add repository roots to {discovery.repos_path()}"
+        )
+
+    entries = sorted(entries + kept, key=lambda e: (e.timestamp, e.session, e.line_number))
+    index.save(entries)
+
+    kinds = {}
+    for entry in entries:
+        kinds[entry.kind] = kinds.get(entry.kind, 0) + 1
+    print(f"Kept {len(timeline)} typed messages from {len(sessions)} sessions.")
+    for kind in signals.KIND_ORDER:
+        print(f"  {kinds.get(kind, 0):>5}  {kind}")
+    if kept:
+        print(
+            f"  {len(kept):>5}  of these kept from earlier scans: their transcripts have been\n"
+            "         deleted since (Claude Code removes old sessions), and the findings stay."
+        )
+    if stats:
+        with_changes = sum(1 for e in entries if e.changes)
+        print(
+            f"\nRead {stats['commits']} commits in {len(discovery.read_repo_allowlist())} "
+            f"repositories.\n"
+            f"  {stats['claimed']:>5}  matched to a conversation "
+            f"({stats['strong']} because the changed file was named in it)\n"
+            f"  {stats['landed']:>5}  landed on a finding\n"
+            f"  {with_changes:>5}  findings now carry the code they changed\n"
+            f"  {stats['contested']:>5}  had another session live in the same repo"
+        )
+    fresh = index.only_new(entries)
+    if len(fresh) != len(entries):
+        print(
+            f"\n{len(fresh)} of these were seen for the first time on this scan."
+            + (" See: paper-trail loops --new" if fresh else "")
+        )
+    print(f"\nIndex written to {index.STATE_FILE}")
+    return 0
+
+
+def cmd_loops(args) -> int:
+    settings = _settings()
+    entries = index.load()
+    if not entries:
+        print("No index yet. Run: paper-trail scan")
+        return 1
+    print(notes.terminal_loops(entries, settings.stale_after_days, args.limit, new_only=args.new))
+    return 0
+
+
+def cmd_explain(args) -> int:
+    settings = _settings()
+    entries = index.load()
+    if not entries:
+        print("No index yet. Run: paper-trail scan")
+        return 1
+    wanted = [e for e in entries if e.kind == args.kind]
+    wanted.sort(key=lambda e: e.timestamp, reverse=True)
+    if not args.all:
+        wanted = wanted[: args.limit]
+    print(f"Recovering the reasoning behind {len(wanted)} {args.kind}s.")
+    print("  Roughly ten seconds each, paid once — answers are cached as they arrive.")
+
+    def progress(done, total):
+        print(f"  asked {done}/{total} ...", end="\r", flush=True)
+
+    try:
+        reasons, stats = explain.explain_entries(
+            wanted,
+            settings.transcripts_root,
+            settings.runner("explain"),
+            _permit(args, settings),
+            settings.explain_batch,
+            settings.explain_before,
+            settings.explain_after,
+            cache=explain.load_cache(),
+            progress=progress if not args.quiet else None,
+            save=explain.save_cache,
+        )
+    except consent.NotSent as exc:
+        print(f"\n{exc}\n", file=sys.stderr)
+        return 1
+    except explain.ModelUnavailable as exc:
+        print(f"\n{exc}\n  Answers that arrived before this were kept.\n", file=sys.stderr)
+        return 2
+    print(" " * 40, end="\r")
+    print(
+        f"{stats['explained']} explained, {stats['not_stated']} had no reason stated "
+        f"in the conversation, {stats['cached']} already known"
+        + (f", {stats['failed']} the model would not answer" if stats["failed"] else "")
+        + f". {stats['calls']} calls."
+    )
+    print(f"\nCached in {explain.CACHE_FILE}. They appear in `notes` and in `why --explain`.")
+    return 0
+
+
+def cmd_rules(args) -> int:
+    entries = index.load()
+    if not entries:
+        print("No index yet. Run: paper-trail scan")
+        return 1
+    print(notes.terminal_repeats(entries, args.limit, new_only=args.new))
+    return 0
+
+
+def cmd_fix(args) -> int:
+    settings = _settings()
+    return _fix_cli().run(args, settings, _permit(args, settings))
+
+
+def cmd_why(args) -> int:
+    settings = _settings()
+    allowed_roots = discovery.read_repo_allowlist()
+    spans = index.load_spans()
+    if not spans:
+        print("No session index yet. Run: paper-trail scan")
+        return 1
+    entries = index.load()
+    repo, relative, answers = why.explain(
+        args.path,
+        spans,
+        entries,
+        allowed_roots,
+        settings.transcripts_root,
+        settings.min_message_chars,
+        settings.max_message_chars,
+        settings.commit_grace_minutes,
+        limit=args.limit,
+    )
+    if args.explain:
+        try:
+            why.explain_answers(answers, entries, spans, settings, settings.runner("explain"),
+                                _permit(args, settings))
+        except (consent.NotSent, explain.ModelUnavailable) as exc:
+            print(f"{exc}\n", file=sys.stderr)
+    print(why.render(repo, relative, answers, settings.context_chars, explain.load_cache()))
+    return 0
+
+
+def cmd_notes(args) -> int:
+    settings = _settings()
+    entries = index.load()
+    if not entries:
+        print("No index yet. Run: paper-trail scan")
+        return 1
+    out_dir = Path(args.out).expanduser() if args.out else REPO_ROOT / "output" / "vault"
+    sessions_read = len({e.session for e in entries})
+    try:
+        written = notes.write_all(
+            entries,
+            out_dir,
+            settings.stale_after_days,
+            sessions_read,
+            reasons=explain.load_cache(),
+        )
+    except notes.NotOurs as exc:
+        print(f"\n{exc}\n", file=sys.stderr)
+        return 1
+    print(f"Wrote {len(written)} notes into {out_dir}")
+    for path in written:
+        print(f"  {path.name}")
+    return 0
+
+
+def cmd_doctor(args) -> int:
+    settings = _settings()
+    problems = []
+    print("Settings")
+    for name, getter in (
+        ("PT_TRANSCRIPTS_ROOT", lambda: settings.transcripts_root),
+        ("PT_CODEX_ROOT", lambda: settings.codex_root),
+        ("PT_STALE_AFTER_DAYS", lambda: settings.stale_after_days),
+        ("PT_CONTEXT_CHARS", lambda: settings.context_chars),
+        ("PT_MIN_MESSAGE_CHARS", lambda: settings.min_message_chars),
+        ("PT_MAX_MESSAGE_CHARS", lambda: settings.max_message_chars),
+        ("PT_FOLLOWUP_TERMS", lambda: settings.followup_terms),
+        ("PT_RARE_TERM_MAX_MESSAGES", lambda: settings.rare_term_max_messages),
+        ("PT_JOIN_LOOKBACK_MINUTES", lambda: settings.join_lookback_minutes),
+        ("PT_COMMIT_GRACE_MINUTES", lambda: settings.commit_grace_minutes),
+        ("PT_EXPLAIN_BATCH", lambda: settings.explain_batch),
+        ("PT_EXPLAIN_BEFORE", lambda: settings.explain_before),
+        ("PT_EXPLAIN_AFTER", lambda: settings.explain_after),
+        *_fix_doctor_settings(settings),
+    ):
+        try:
+            print(f"  ok    {name} = {getter()}")
+        except SettingNotStated as exc:
+            problems.append(str(exc))
+            print(f"  MISSING {name}")
+
+    root = None
+    try:
+        root = settings.transcripts_root
+    except SettingNotStated:
+        pass
+    print("\nAccess")
+    codex_present = False
+    try:
+        codex_present = settings.codex_root.exists()
+    except SettingNotStated:
+        pass
+    if root and not root.exists() and codex_present:
+        print(f"  none  transcripts root {root} (only Codex is read)")
+    elif root and not root.exists():
+        problems.append(f"{root} does not exist")
+        print(f"  MISSING transcripts root {root}")
+    elif root:
+        print(f"  ok    transcripts root exists: {root}")
+    try:
+        codex = settings.codex_root
+        found = len(discovery.find_codex_sessions(codex, discovery.read_allowlist()))
+        print(
+            f"  ok    Codex: {found} sessions in allowed projects"
+            if codex.exists()
+            else f"  none  Codex: nothing at {codex}, so only Claude Code is read"
+        )
+    except SettingNotStated:
+        pass
+    allowlist = discovery.read_allowlist()
+    print(f"  {'ok   ' if allowlist else 'EMPTY'} {len(allowlist)} projects allowed")
+    if not allowlist:
+        problems.append("no projects allowed; nothing can be read")
+    repos = discovery.read_repo_allowlist()
+    missing = [r for r in repos if not Path(r, ".git").exists()]
+    print(f"  {'ok   ' if repos else 'EMPTY'} {len(repos)} repositories allowed")
+    if not repos:
+        problems.append(
+            "no repositories allowed; findings cannot be joined to the code they "
+            "changed. Add roots to _config/repos.txt"
+        )
+    for root in missing:
+        problems.append(f"{root} is in repos.txt but has no .git — nothing to join")
+        print(f"  MISSING repository {root}")
+
+    problems.extend(_check_runners(settings))
+
+    print("\nIndex")
+    entries = index.load()
+    print(f"  {'ok   ' if entries else 'none '} {len(entries)} findings on disk")
+
+    if problems:
+        print(f"\n{len(problems)} problem(s):\n")
+        for problem in problems:
+            print(f"  - {problem}\n")
+        return 1
+    print("\nAll good.")
+    return 0
+
+
+def _fix_doctor_settings(settings):
+    if not _has_fix():
+        return ()
+    return tuple((name, lambda read=read: read(settings))
+                 for name, read in _fix_cli().DOCTOR_SETTINGS)
+
+
+def _check_runners(settings) -> list[str]:
+    """Every setting that decides where text is sent, and whether each runner is there."""
+    problems = []
+    fix_runners = _fix_cli().RUNNER_CHECKS if _has_fix() else ()
+    print("\nSending text to a model (explain, why --explain" + (", fix)" if fix_runners else ")"))
+    for name, getter in (
+        ("PT_LOCAL_RUNNERS", lambda: " ".join(settings.local_runners)),
+        ("PT_UNATTENDED_CLOUD_SENDS",
+         lambda: "allow — with no one at the terminal, a cloud runner is still sent text"
+         if settings.unattended_cloud_sends
+         else "refuse — with no one at the terminal, nothing goes to a cloud runner"),
+    ):
+        try:
+            print(f"  ok    {name} = {getter()}")
+        except SettingNotStated as exc:
+            problems.append(str(exc))
+            print(f"  MISSING {name}")
+    for which, label, own, hint in (
+        ("explain", "explain, why --explain", ("PT_EXPLAIN_COMMAND", "PT_EXPLAIN_MODEL"), ""),
+        *fix_runners,
+    ):
+        command_name, model_name = own
+        print(f"\n  {label}")
+        if which != "explain" and not settings.stated(command_name):
+            print(f"        {command_name} not set, so it uses the explain runner")
+            if hint:
+                print(hint)
+            if settings.stated(model_name):
+                problems.append(
+                    f"{model_name} is set but {command_name} is not, so the model line is "
+                    f"ignored and {label} uses the explain runner and its model. Set both, "
+                    "or remove the model line."
+                )
+            continue
+        try:
+            runner = settings.runner(which)
+            argv, _ = explain.build_command(runner.command, "x", runner.model)
+        except (SettingNotStated, explain.ModelUnavailable) as exc:
+            problems.append(str(exc))
+            print(f"  MISSING {command_name} / {model_name}")
+            continue
+        found = shutil.which(argv[0])
+        print(f"  {'ok   ' if found else 'MISSING'} {command_name} = {runner.command}")
+        print(f"  ok    {model_name} = {runner.model}")
+        print(f"        `{runner.program}` is {runner.where}")
+        if not found:
+            problems.append(
+                f"{argv[0]} is not installed, so {label} cannot run. Everything else works "
+                f"without it; see {command_name} in the settings for other runners."
+            )
+    return problems
+
+
+QUIET_SENDS = (
+    "no progress output. Also means no one is at the terminal, so nothing is sent to a "
+    "cloud runner unless PT_UNATTENDED_CLOUD_SENDS=allow"
+)
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(prog="paper-trail", description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=False)
+    parser.set_defaults(func=cmd_home)
+
+    p = sub.add_parser("setup", help="first run: find what is on this machine")
+    p.add_argument(
+        "--allow-all",
+        action="store_true",
+        dest="allow_all",
+        help="switch every project on, instead of leaving them all off",
+    )
+    p.add_argument("--force", action="store_true", help="overwrite choices already made")
+    p.set_defaults(func=cmd_setup)
+
+    p = sub.add_parser("projects", help="what is on disk, and what is allowed")
+    p.add_argument(
+        "--min-sessions",
+        type=int,
+        default=5,
+        dest="min_sessions",
+        help="hide folders with fewer sessions than this (default 5); "
+        "allowed folders are always shown",
+    )
+    p.set_defaults(func=cmd_projects)
+
+    p = sub.add_parser("scan", help="read the allowed sessions and build the index")
+    p.add_argument("--quiet", action="store_true", help="no progress output")
+    p.set_defaults(func=cmd_scan)
+
+    p = sub.add_parser("loops", help="what you dropped, oldest first")
+    p.add_argument("--limit", type=int, default=25, help="how many to print")
+    p.add_argument(
+        "--new",
+        action="store_true",
+        help="only what the last scan found for the first time (everything, on a first scan)",
+    )
+    p.set_defaults(func=cmd_loops)
+
+    p = sub.add_parser(
+        "explain",
+        help="recover WHY the decisions were made (sends extracts to a model, asks first)",
+    )
+    p.add_argument("--limit", type=int, default=25, help="how many, newest first (default 25)")
+    p.add_argument("--all", action="store_true", help="every one of them, however long it takes")
+    p.add_argument(
+        "--kind",
+        default=signals.DECISION,
+        choices=signals.KIND_ORDER,
+        help="which findings to explain (default: decisions)",
+    )
+    p.add_argument("--quiet", action="store_true", help=QUIET_SENDS)
+    p.set_defaults(func=cmd_explain)
+
+    p = sub.add_parser("rules", help="the rules you had to give more than once")
+    p.add_argument("--limit", type=int, default=25, help="how many to print")
+    p.add_argument(
+        "--new",
+        action="store_true",
+        help="only what the last scan found for the first time (everything, on a first scan)",
+    )
+    p.set_defaults(func=cmd_rules)
+
+    if _has_fix():
+        _fix_cli().add_parser(sub, QUIET_SENDS, cmd_fix)
+
+    p = sub.add_parser("why", help="the conversation that decided this file")
+    p.add_argument("path", help="a file inside an allowed repository")
+    p.add_argument("--limit", type=int, default=5, help="how many commits back (default 5)")
+    p.add_argument(
+        "--explain",
+        action="store_true",
+        help="also ask the model which message caused each change; sends the diffs and "
+        "your messages, and asks first (about ten seconds)",
+    )
+    p.set_defaults(func=cmd_why)
+
+    p = sub.add_parser("notes", help="write the notes into a vault folder")
+    p.add_argument(
+        "--out",
+        help="destination folder (default: output/vault); a note there that Paper Trail "
+        "did not write stops the whole write",
+    )
+    p.set_defaults(func=cmd_notes)
+
+    p = sub.add_parser("doctor", help="check the settings before blaming the data")
+    p.set_defaults(func=cmd_doctor)
+
+    args = parser.parse_args(argv)
+    try:
+        return args.func(args)
+    except SettingNotStated as exc:
+        print(f"\n{exc}\n", file=sys.stderr)
+        return 2
+    except discovery.NothingAllowed as exc:
+        print(f"\n{exc}\n", file=sys.stderr)
+        return 2
+    except discovery.RepoNotAllowed as exc:
+        print(f"\n{exc}\n", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

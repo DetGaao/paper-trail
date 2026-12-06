@@ -1,0 +1,21 @@
+# Which projects Paper Trail may read. One raw folder name per line.
+#
+# DEFAULT DENY. A project not named here is never opened, never counted, and
+# never appears in a note. A project added to this machine tomorrow stays
+# invisible until someone writes its name in this file.
+#
+# This is deliberately the opposite of a blocklist. A blocklist makes everything
+# readable and relies on you remembering to carve things out, so a new private
+# project leaks the moment it appears. Here, forgetting fails closed.
+#
+# Written by `paper-trail setup`, which read no messages to build it.
+# Everything below is switched OFF. Delete the `# ` in front of a line to allow
+# it, and leave anything private commented out.
+#
+# Think about what is in these conversations before you allow them: mailboxes,
+# medical or legal papers, other people's data, anything under an agreement you
+# signed. The tool cannot tell those apart. You can.
+
+# Nothing is allowed yet, which is why nothing can be read.
+# Run `paper-trail setup` and this file's real twin appears next to it,
+# filled in with what is actually on your machine — all of it switched off.

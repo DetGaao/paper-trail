@@ -1,0 +1,18 @@
+output/
+__pycache__/
+*.pyc
+.state/
+.DS_Store
+
+# What may be read is a choice made on one machine, not something to ship.
+# A cloned copy that carried someone else's list would name their projects to
+# everyone who downloaded it. `paper-trail setup` writes these.
+_config/projects.txt
+_config/repos.txt
+_config/machine-prefixes.txt
+
+# Words that must never be published. Not shipped, for obvious reasons.
+_config/never-publish.txt
+
+# Built by publish.sh, rebuilt on demand.
+dist/

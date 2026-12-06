@@ -1,0 +1,15 @@
+# Which repositories Paper Trail may open with git, and name in output.
+#
+# DEFAULT DENY, the same rule as projects.txt and for the same reason.
+#
+# This is a SECOND list because it answers a different question: which code may
+# be named, not which conversations may be read. The sets are not the same. Work
+# often lands in a repository other than the one the session was standing in.
+#
+# One absolute path per line, and it must be the repository root — the folder
+# holding `.git`. A subfolder is not enough; work inside it is found through the
+# root.
+#
+# Everything below is switched OFF. Delete the `# ` to allow one.
+
+# Written by `paper-trail setup`. Nothing is allowed until you say so.

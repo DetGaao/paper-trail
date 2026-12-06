@@ -1,0 +1,12 @@
+# Openings that mean one of YOUR agents is talking, not you.
+#
+# One per line, lowercase, matched at the start of a message only. Two general
+# ones ship in the code; everything here is particular to a machine, which is
+# why this file is not shipped with it.
+#
+# Look at what your own schedulers and pods open with. Anything that starts the
+# same way every time belongs here.
+#
+# run the nightly sweep
+# task dispatched to
+# you are the release bot
